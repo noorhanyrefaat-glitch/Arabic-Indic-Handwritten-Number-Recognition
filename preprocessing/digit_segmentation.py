@@ -42,3 +42,22 @@ def segment_multi_digit_number(image_path, target_size=(28, 28), pad=4, min_area
         digits.append(cv2.resize(sq, target_size))
 
     return thresh, vis, digits
+def prepare_digits_for_model(digits, layout="NCHW", normalize=True):
+    """يحوّل قائمة الأرقام (28, 28) إلى مصفوفة جاهزة لإدخالها على الموديل."""
+    if not digits:
+        empty_shape = (0, 1, 28, 28) if layout.upper() == "NCHW" else (0, 28, 28, 1)
+        return np.empty(empty_shape, dtype=np.float32)
+
+    arr = np.stack(digits, axis=0)  # (N, H, W)
+    if normalize:
+        arr = arr.astype(np.float32) / 255.0
+    else:
+        arr = arr.astype(np.float32)
+
+    layout = layout.upper()
+    if layout == "NCHW":
+        return np.expand_dims(arr, axis=1)  # (N, 1, H, W)
+    elif layout == "NHWC":
+        return np.expand_dims(arr, axis=-1)  # (N, H, W, 1)
+    else:
+        raise ValueError("layout لازم يكون 'NCHW' أو 'NHWC'")
