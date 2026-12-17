@@ -1,63 +1,76 @@
-﻿import cv2
+"""فصل الأرقام: الخطوات 5 إلى 9."""
+import cv2
 import numpy as np
 
-def segment_multi_digit_number(image_path, target_size=(28, 28), pad=4, min_area=20, min_h=5, border_crop=15):
-    gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
-    if gray is None:
-        raise FileNotFoundError(f"مش عارف يقرأ الصورة من المسار ده: {image_path}")
+from image_processing import preprocess
 
-    # قص حواف السكانر الغامقة لو الصورة كبيرة
-    h_img, w_img = gray.shape
-    if border_crop > 0 and h_img > 2 * border_crop and w_img > 2 * border_crop:
-        gray = gray[border_crop:h_img - border_crop, border_crop:w_img - border_crop]
 
-    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+def find_boxes(clean):
+    """5) اكتشاف حدود الأرقام، مع ضم أجزاء الرقم المقطوع."""
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    boxes = [list(cv2.boundingRect(c)) for c in contours]
+    if not boxes:
+        return []
+    ref_h = np.percentile([b[3] for b in boxes], 75)
 
-    thresh = cv2.adaptiveThreshold(
-        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 10
-    )
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                ax, ay, aw, ah = boxes[i]
+                bx, by, bw, bh = boxes[j]
+                x_overlap = min(ax + aw, bx + bw) - max(ax, bx)
+                y_gap = max(ay, by) - min(ay + ah, by + bh)
+                if x_overlap > 0.5 * min(aw, bw) and y_gap < 0.25 * ref_h:
+                    x, y = min(ax, bx), min(ay, by)
+                    boxes[i] = [x, y, max(ax + aw, bx + bw) - x, max(ay + ah, by + bh) - y]
+                    del boxes[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return [tuple(b) for b in boxes]
 
-    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    boxes = []
-    for c in contours:
-        x, y, w, h = cv2.boundingRect(c)
-        if (w * h >= min_area) and (h >= min_h):
-            boxes.append((x, y, w, h))
+def sort_left_to_right(boxes):
+    """7) الأعداد العربية بتتكتب من الشمال لليمين (سطر واحد)."""
+    return sorted(boxes, key=lambda b: b[0] + b[2] / 2)
 
-    # ترتيب الخانات من الشمال لليمين
-    boxes.sort(key=lambda b: b[0])
 
-    vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+def normalize_digit(crop, size=28, inner=20):
+    """8) تصغير مع الحفاظ على النسبة (أطول ضلع = inner) ثم توسيط وPadding."""
+    h, w = crop.shape
+    s = inner / max(h, w)
+    nw, nh = max(1, round(w * s)), max(1, round(h * s))
+    interp = cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC
+    small = cv2.resize(crop, (nw, nh), interpolation=interp)
+    canvas = np.zeros((size, size), np.uint8)
+    top, left = (size - nh) // 2, (size - nw) // 2
+    canvas[top:top + nh, left:left + nw] = small
+    return canvas
+
+
+def segment_multi_digit_number(source):
+    """يرجع (الصورة الثنائية النظيفة، صورة بالمربعات، قائمة الأرقام 28×28)."""
+    stages = preprocess(source)
+    clean = stages["clean"]
+    boxes = sort_left_to_right(find_boxes(clean))
+
+    vis = cv2.cvtColor(stages["gray"], cv2.COLOR_GRAY2BGR)
     digits = []
+    for n, (x, y, w, h) in enumerate(boxes, 1):
+        # 6) كل رقم في صورة مستقلة
+        digits.append(normalize_digit(clean[y:y + h, x:x + w]))
+        cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 200, 0), 2)
+        cv2.putText(vis, str(n), (x, max(12, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+    return clean, vis, digits
 
-    for x, y, w, h in boxes:
-        cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 255, 0), 2)
-        crop = thresh[y:y + h, x:x + w]
 
-        side = max(w, h) + 2 * pad
-        sq = np.zeros((side, side), dtype=np.uint8)
-        sq[(side - h) // 2:(side - h) // 2 + h, (side - w) // 2:(side - w) // 2 + w] = crop
-
-        digits.append(cv2.resize(sq, target_size))
-
-    return thresh, vis, digits
-def prepare_digits_for_model(digits, layout="NCHW", normalize=True):
-    """يحوّل قائمة الأرقام (28, 28) إلى مصفوفة جاهزة لإدخالها على الموديل."""
-    if not digits:
-        empty_shape = (0, 1, 28, 28) if layout.upper() == "NCHW" else (0, 28, 28, 1)
-        return np.empty(empty_shape, dtype=np.float32)
-
-    arr = np.stack(digits, axis=0)  # (N, H, W)
-    if normalize:
-        arr = arr.astype(np.float32) / 255.0
-    else:
-        arr = arr.astype(np.float32)
-
+def prepare_digits_for_model(digits, layout="NCHW"):
+    """9) مصفوفة float32 بقيم من 0 إلى 1: ‏(N,1,28,28) أو (N,28,28,1)."""
     layout = layout.upper()
-    if layout == "NCHW":
-        return np.expand_dims(arr, axis=1)  # (N, 1, H, W)
-    elif layout == "NHWC":
-        return np.expand_dims(arr, axis=-1)  # (N, H, W, 1)
-    else:
+    if layout not in ("NCHW", "NHWC"):
         raise ValueError("layout لازم يكون 'NCHW' أو 'NHWC'")
+    arr = np.asarray(digits, np.float32).reshape(-1, 28, 28) / 255.0
+    return arr[:, None] if layout == "NCHW" else arr[..., None]
